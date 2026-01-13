@@ -1,0 +1,336 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Workday Timer</title>
+  <style>
+    :root { font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif; }
+    body { margin: 0; padding: 18px; background: #0b0c10; color: #e8e8e8; }
+    .wrap { max-width: 720px; margin: 0 auto; }
+    .card { background: #12141a; border: 1px solid #242834; border-radius: 14px; padding: 14px; margin-bottom: 12px; }
+    .row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    label { display: block; font-size: 12px; color: #b9bcc7; margin-bottom: 6px; }
+    input, button {
+      width: 100%; box-sizing: border-box;
+      border-radius: 10px; border: 1px solid #2b3140;
+      background: #0f1117; color: #e8e8e8;
+      padding: 10px 10px; font-size: 14px;
+    }
+    button { cursor: pointer; }
+    button.primary { border-color: #3a7bd5; }
+    button.danger { border-color: #b94a48; }
+
+    .big { font-size: 34px; font-weight: 700; letter-spacing: 0.5px; }
+    .mid { font-size: 18px; }
+    .muted { color: #b9bcc7; }
+
+    .bar { height: 12px; background: #0f1117; border: 1px solid #2b3140; border-radius: 999px; overflow: hidden; }
+    .bar > div { height: 100%; width: 0%; background: #3a7bd5; }
+
+    .pill { display: inline-block; padding: 4px 8px; border: 1px solid #2b3140; border-radius: 999px; font-size: 12px; color: #b9bcc7; }
+    .actions { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px; }
+    @media (max-width: 640px) { .row, .actions { grid-template-columns: 1fr; } }
+
+    /* NEW: centered + bigger money and percent */
+    .centerBlock { text-align: center; margin-top: 10px; }
+    .earnedBig { font-size: 46px; font-weight: 800; line-height: 1.05; }
+    .pctBig { font-size: 28px; font-weight: 700; margin-top: 8px; }
+    .subtleCenter { text-align: center; color: #b9bcc7; margin-top: 6px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <div class="row">
+        <div>
+          <label>Start (HH:MM)</label>
+          <input id="start" type="time" value="09:00" />
+        </div>
+        <div>
+          <label>End (HH:MM)</label>
+          <input id="end" type="time" value="17:00" />
+        </div>
+      </div>
+
+      <div class="row" style="margin-top:10px">
+        <div>
+          <label>Hourly rate</label>
+          <input id="rate" type="number" inputmode="decimal" step="0.01" value="45.00" />
+        </div>
+        <div>
+          <label>Currency</label>
+          <input id="cur" type="text" value="$" maxlength="6" />
+        </div>
+      </div>
+
+      <div class="actions" style="margin-top:10px">
+        <button id="apply" class="primary">Apply / Reset day</button>
+        <button id="startNow">Set start = now</button>
+        <button id="resetBreaks" class="danger">Reset breaks</button>
+      </div>
+
+      <div class="muted" style="margin-top:10px">
+        Settings auto-save in this browser.
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="pill" id="statusPill">Status</div>
+
+      <div class="centerBlock">
+        <div class="big" id="timeLeft">00:00:00</div>
+
+        <!-- NEW: big centered money + percent with emojis -->
+        <div class="earnedBig" id="earned">💵 $0.00 💵</div>
+        <div class="pctBig" id="pct">💰 Paid day complete: 0.0% 💰</div>
+        <div class="subtleCenter" id="rateLine"></div>
+      </div>
+
+      <div style="margin-top:14px" class="bar"><div id="barFill"></div></div>
+    </div>
+
+    <div class="card">
+      <div class="row">
+        <div>
+          <div class="mid" id="breakState">Break: not running</div>
+          <div class="muted" id="breakTotal">Total break: 00:00:00</div>
+        </div>
+        <div>
+          <button id="toggleBreak" class="primary">Start break</button>
+        </div>
+      </div>
+      <div class="muted" style="margin-top:8px">
+        Break time is treated as unpaid (excluded from % complete + earnings).
+      </div>
+    </div>
+  </div>
+
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+
+  const els = {
+    start: $("start"),
+    end: $("end"),
+    rate: $("rate"),
+    cur: $("cur"),
+    apply: $("apply"),
+    startNow: $("startNow"),
+    resetBreaks: $("resetBreaks"),
+    timeLeft: $("timeLeft"),
+    earned: $("earned"),
+    pct: $("pct"),
+    rateLine: $("rateLine"),
+    barFill: $("barFill"),
+    toggleBreak: $("toggleBreak"),
+    breakState: $("breakState"),
+    breakTotal: $("breakTotal"),
+    statusPill: $("statusPill"),
+  };
+
+  const LS_KEY = "workday_timer_v1";
+
+  let state = {
+    start: "09:00",
+    end: "17:00",
+    rate: 45.00,
+    cur: "$",
+    breakRunning: false,
+    breakStartedAt: null,
+    breakTotalMs: 0,
+    startTs: null,
+    endTs: null,
+    appliedOnDate: null,
+  };
+
+  function pad2(n){ return String(n).padStart(2,"0"); }
+
+  function fmtMs(ms){
+    ms = Math.max(0, ms|0);
+    const total = Math.floor(ms/1000);
+    const h = Math.floor(total/3600);
+    const m = Math.floor((total%3600)/60);
+    const s = total%60;
+    return `${pad2(h)}:${pad2(m)}:${pad2(s)}`;
+  }
+
+  function todayStr(d=new Date()){
+    return `${d.getFullYear()}-${pad2(d.getMonth()+1)}-${pad2(d.getDate())}`;
+  }
+
+  function parseTimeToTodayTs(hhmm){
+    const [h,m] = hhmm.split(":").map(Number);
+    const d = new Date();
+    d.setHours(h, m, 0, 0);
+    return d.getTime();
+  }
+
+  function applySchedule(resetBreaks=true){
+    const now = new Date();
+    const st = els.start.value || state.start;
+    const en = els.end.value || state.end;
+
+    let startTs = parseTimeToTodayTs(st);
+    let endTs = parseTimeToTodayTs(en);
+    if (endTs <= startTs) endTs += 24*3600*1000;
+
+    state.start = st;
+    state.end = en;
+    state.rate = Number(els.rate.value || state.rate) || 0;
+    state.cur = (els.cur.value || state.cur || "$").trim() || "$";
+
+    state.startTs = startTs;
+    state.endTs = endTs;
+    state.appliedOnDate = todayStr(now);
+
+    if (resetBreaks){
+      state.breakRunning = false;
+      state.breakStartedAt = null;
+      state.breakTotalMs = 0;
+      els.toggleBreak.textContent = "Start break";
+    }
+
+    syncInputs();
+    save();
+  }
+
+  function syncInputs(){
+    els.start.value = state.start;
+    els.end.value = state.end;
+    els.rate.value = state.rate;
+    els.cur.value = state.cur;
+  }
+
+  function save(){
+    localStorage.setItem(LS_KEY, JSON.stringify(state));
+  }
+
+  function load(){
+    try {
+      const raw = localStorage.getItem(LS_KEY);
+      if (!raw) return;
+      const obj = JSON.parse(raw);
+      state = { ...state, ...obj };
+    } catch {}
+  }
+
+  function clamp(x, a, b){ return Math.max(a, Math.min(b, x)); }
+
+  function paidElapsedAndTotal(nowTs){
+    const totalMs = state.endTs - state.startTs;
+
+    let elapsedMs = 0;
+    if (nowTs <= state.startTs) elapsedMs = 0;
+    else if (nowTs >= state.endTs) elapsedMs = totalMs;
+    else elapsedMs = nowTs - state.startTs;
+
+    let breakMs = state.breakTotalMs;
+    if (state.breakRunning && state.breakStartedAt != null){
+      breakMs += (nowTs - state.breakStartedAt);
+    }
+
+    const breakForElapsed = clamp(breakMs, 0, elapsedMs);
+    const breakForTotal = clamp(breakMs, 0, totalMs);
+
+    const paidElapsedMs = elapsedMs - breakForElapsed;
+    let paidTotalMs = totalMs - breakForTotal;
+    if (paidTotalMs <= 0) paidTotalMs = 1000;
+
+    return { paidElapsedMs, paidTotalMs, breakMs };
+  }
+
+  function tick(){
+    const now = new Date();
+    const tstr = todayStr(now);
+    if (state.appliedOnDate && state.appliedOnDate !== tstr){
+      applySchedule(true);
+    }
+    if (state.startTs == null || state.endTs == null){
+      applySchedule(true);
+    }
+
+    const nowTs = Date.now();
+    const { paidElapsedMs, paidTotalMs, breakMs } = paidElapsedAndTotal(nowTs);
+
+    const timeLeftMs = state.endTs - nowTs;
+    const started = nowTs >= state.startTs;
+    const ended = nowTs >= state.endTs;
+
+    let status = "Not started";
+    if (started && !ended) status = "In progress";
+    if (ended) status = "Finished";
+    if (state.breakRunning) status = "On break";
+    els.statusPill.textContent = status;
+
+    if (!started){
+      els.timeLeft.textContent = `Starts in: ${fmtMs(state.startTs - nowTs)}`;
+    } else if (ended){
+      els.timeLeft.textContent = `Finished: ${fmtMs(nowTs - state.endTs)} ago`;
+    } else {
+      els.timeLeft.textContent = `Time left: ${fmtMs(timeLeftMs)}`;
+    }
+
+    const earned = (paidElapsedMs / 3600000) * (Number(state.rate) || 0);
+    const cur = (state.cur || "$").trim() || "$";
+    const earnedStr = `${cur}${earned.toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2})}`;
+    els.earned.textContent = `💵 ${earnedStr} 💵`;
+
+    const pct = clamp((paidElapsedMs / paidTotalMs) * 100, 0, 100);
+    els.pct.textContent = `💰 Paid day complete: ${pct.toFixed(1)}% 💰`;
+    els.barFill.style.width = `${pct}%`;
+
+    els.rateLine.textContent = `Rate: ${cur}${Number(state.rate||0).toFixed(2)}/hr`;
+
+    if (state.breakRunning && state.breakStartedAt != null){
+      els.breakState.textContent = `Break: RUNNING (${fmtMs(nowTs - state.breakStartedAt)})`;
+      els.toggleBreak.textContent = "End break";
+    } else {
+      els.breakState.textContent = "Break: not running";
+      els.toggleBreak.textContent = "Start break";
+    }
+    els.breakTotal.textContent = `Total break: ${fmtMs(breakMs)}`;
+
+    requestAnimationFrame(tick);
+  }
+
+  els.apply.addEventListener("click", () => applySchedule(true));
+  els.startNow.addEventListener("click", () => {
+    const d = new Date();
+    els.start.value = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+    applySchedule(true);
+  });
+  els.resetBreaks.addEventListener("click", () => {
+    state.breakRunning = false;
+    state.breakStartedAt = null;
+    state.breakTotalMs = 0;
+    save();
+  });
+
+  els.toggleBreak.addEventListener("click", () => {
+    const nowTs = Date.now();
+    if (!state.breakRunning){
+      state.breakRunning = true;
+      state.breakStartedAt = nowTs;
+    } else {
+      if (state.breakStartedAt != null){
+        state.breakTotalMs += (nowTs - state.breakStartedAt);
+      }
+      state.breakRunning = false;
+      state.breakStartedAt = null;
+    }
+    save();
+  });
+
+  for (const el of [els.start, els.end, els.rate, els.cur]){
+    el.addEventListener("change", () => applySchedule(false));
+  }
+
+  load();
+  syncInputs();
+  applySchedule(false);
+  tick();
+})();
+</script>
+</body>
+</html>
